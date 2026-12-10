@@ -1,9 +1,48 @@
+import hashlib
+import math
+import re
 import chromadb
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from google.genai import types
 from llm_helper import call_gemini
 
+
+class LightweightHashEmbedding(EmbeddingFunction[Documents]):
+    """Zero-dependency, low-RAM (<1MB) deterministic TF-IDF/n-gram embedding function for ChromaDB."""
+
+    def __init__(self, dim: int = 384):
+        self.dim = dim
+
+    def _embed_text(self, text: str) -> list[float]:
+        vec = [0.0] * self.dim
+        tokens = re.findall(r"[a-z0-9]{2,}", text.lower())
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+
+        # Unigrams + bigrams for strong technical/syllabus phrase matching
+        terms = tokens + [f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)]
+        counts: dict[str, int] = {}
+        for t in terms:
+            counts[t] = counts.get(t, 0) + 1
+
+        for term, tf in counts.items():
+            digest = hashlib.blake2b(term.encode("utf-8"), digest_size=8).digest()
+            h = int.from_bytes(digest, "little")
+            idx = h % self.dim
+            sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+            vec[idx] += sign * (1.0 + math.log(tf))
+
+        norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+        return [x / norm for x in vec]
+
+    def __call__(self, input: Documents) -> Embeddings:
+        return [self._embed_text(doc) for doc in input]
+
+
 # Create a local persistent ChromaDB folder inside backend/
 chroma_client = chromadb.PersistentClient(path="./chroma_db")
+embedding_fn = LightweightHashEmbedding(dim=384)
 
 
 def chunk_pages(pages: list[dict], chunk_size: int = 700, overlap: int = 120) -> list[dict]:
@@ -28,8 +67,11 @@ def chunk_pages(pages: list[dict], chunk_size: int = 700, overlap: int = 120) ->
 
 
 def index_document(doc_id: str, filename: str, pages: list[dict]) -> int:
-    """Stores all chunks of an uploaded PDF into ChromaDB."""
-    collection = chroma_client.get_or_create_collection(name="study_materials")
+    """Stores all chunks of an uploaded PDF/PPTX into ChromaDB."""
+    collection = chroma_client.get_or_create_collection(
+        name="study_materials",
+        embedding_function=embedding_fn,
+    )
 
     # Remove old chunks for this same file if re-uploaded
     existing = collection.get(where={"doc_id": doc_id})
@@ -44,13 +86,23 @@ def index_document(doc_id: str, filename: str, pages: list[dict]) -> int:
     documents = [c["text"] for c in chunks]
     metadatas = [{"doc_id": doc_id, "filename": filename, "page": c["page"]} for c in chunks]
 
-    collection.add(ids=ids, documents=documents, metadatas=metadatas)
+    # Batch add in chunks of 100 to keep peak memory tiny on 512MB instances
+    batch_size = 100
+    for i in range(0, len(ids), batch_size):
+        collection.add(
+            ids=ids[i : i + batch_size],
+            documents=documents[i : i + batch_size],
+            metadatas=metadatas[i : i + batch_size],
+        )
     return len(chunks)
 
 
 def ask_notes(question: str, top_k: int = 4) -> dict:
     """Retrieves the top_k closest chunks and handles both slide Q&A and mark-specific practice problems."""
-    collection = chroma_client.get_or_create_collection(name="study_materials")
+    collection = chroma_client.get_or_create_collection(
+        name="study_materials",
+        embedding_function=embedding_fn,
+    )
 
     if collection.count() == 0:
         return {
@@ -58,7 +110,7 @@ def ask_notes(question: str, top_k: int = 4) -> dict:
             "sources": []
         }
 
-    # 1. Semantic Vector Search in ChromaDB
+    # 1. Vector Search in ChromaDB
     results = collection.query(query_texts=[question], n_results=top_k)
 
     retrieved_docs = results["documents"][0]
@@ -108,18 +160,3 @@ STUDENT REQUEST:
         "answer": response.text,
         "sources": sources
     }
-
-
-# Quick test block
-if __name__ == "__main__":
-    from pdf_parser import extract_pdf_pages
-
-    pages = extract_pdf_pages("sample.pdf")
-    num_chunks = index_document("sample_doc", "sample.pdf", pages)
-    print(f"Indexed {num_chunks} chunks into ChromaDB!\n")
-
-    test_q = "Give me a 4-mark numerical problem on first-order differencing and autocorrelation from these notes."
-    print(f"Question: {test_q}\n")
-    result = ask_notes(test_q)
-    print("Answer:\n", result["answer"])
-    print("\nSources used:", result["sources"])

@@ -1,0 +1,15 @@
+node_modules/
+venv/
+.venv/
+backend/venv/
+backend/.venv/
+.env
+backend/.env
+__pycache__/
+backend/__pycache__/
+uploads/
+backend/uploads/
+chroma_db/
+backend/chroma_db/
+frontend/node_modules/
+frontend/dist/

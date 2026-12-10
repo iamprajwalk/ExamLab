@@ -32,7 +32,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_URL || "https://examlab-l579.onrender.com";
 
 const MAX_NOTES_FILES = 10;
 const MAX_PYQ_FILES = 5;

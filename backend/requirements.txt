@@ -10,3 +10,4 @@ sentence-transformers
 rank-bm25
 scikit-learn
 numpy<2.3
+python-pptx
